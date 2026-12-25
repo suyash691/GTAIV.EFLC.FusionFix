@@ -11,6 +11,7 @@ import common;
 import comvars;
 import settings;
 import cutscenecam;
+import nightshadowlimits;
 
 // Night shadows: the shadows of local lights (streetlights, headlights, interior lights).
 // The game renders seven of them per frame and keeps a small cache of static ones. Which lights get them is decided by
@@ -566,7 +567,10 @@ namespace ShadowCuts
 
 namespace NightShadows
 {
-    constexpr int32_t SlotCount = 8; // Slot 0 renders the static cache, 1 to 7 are the per-frame shadows
+    // Slot 0 renders the static cache, the others are the per-frame shadows: 1 to 7, and 1 to 15 once the limits are
+    // raised (nightshadowlimits.ixx), which happens when the game sets its shadows up
+    constexpr int32_t MaxSlotCount = 16;
+    int32_t SlotCount = 8;
     constexpr int32_t SlotStride = 0x110;
     constexpr int32_t SlotTrackingToEnabled = -0x0B;
     constexpr int32_t SlotTrackingToPosition = -0x38;
@@ -576,7 +580,9 @@ namespace NightShadows
     // The game's own tile size is the cached shadows' size, and the per-frame tiles' too. At Ultra, a level above the
     // game's Very High, the per-frame tiles are one and a half times that: sharper people and vehicles for under 1 ms
     // of GPU time a frame.
-    constexpr int32_t CacheCount = 16;
+    // With the limits raised the atlas is laid out there: sixteen per-frame tiles in a block, the cached ones around it
+    constexpr int32_t MaxCacheCount = 64;
+    int32_t CacheCount = 16;
     constexpr int32_t CacheColumns = 6;
     constexpr int32_t CacheStride = 0x100;
     constexpr int32_t UltraQuality = 4;
@@ -597,8 +603,28 @@ namespace NightShadows
         return *pCacheTileSize;
     }
 
+    // The largest texture the device makes; 0 while there is no device to ask
+    int32_t MaxTextureSize()
+    {
+        static int32_t size = 0;
+        if (!size)
+        {
+            if (auto device = rage::grcDevice::GetD3DDevice())
+            {
+                D3DCAPS9 caps = {};
+                if (SUCCEEDED(device->GetDeviceCaps(&caps)))
+                    size = int32_t(std::min(caps.MaxTextureWidth, caps.MaxTextureHeight));
+            }
+        }
+        return size;
+    }
+
     int32_t SlotTileSize(int32_t tileSize, bool ultra)
     {
+        // With the limits raised, Ultra's larger tiles take an atlas ten tiles wide (10240 at Very High's tile size):
+        // on a device that can't make it the per-frame tiles keep the game's size
+        if (ultra && NightShadowLimits::IsActive() && !NightShadowLimits::AtlasFits(tileSize, tileSize * 3 / 2, MaxTextureSize()))
+            ultra = false;
         return ultra ? tileSize * 3 / 2 : tileSize;
     }
 
@@ -607,13 +633,47 @@ namespace NightShadows
         return SlotTileSize(CacheTileSize(), bUltraTiles);
     }
 
+    int32_t AtlasSize(int32_t tileSize, bool ultra)
+    {
+        if (NightShadowLimits::IsActive())
+            return NightShadowLimits::AtlasSize(tileSize, SlotTileSize(tileSize, ultra));
+        return tileSize * CacheColumns;
+    }
+
     int32_t AtlasSize()
     {
-        return CacheTileSize() * CacheColumns;
+        return AtlasSize(CacheTileSize(), bUltraTiles);
     }
 
     void SetUpAtlasLayout()
     {
+        if (NightShadowLimits::IsActive())
+        {
+            // Sixteen slots and more cached shadows: each tile where the limits' layout puts it
+            NightShadowLimits::SetUpLayout(CacheTileSize(), SlotTileSize());
+            auto atlas = float(AtlasSize());
+            for (int32_t slot = 0; slot < SlotCount; slot++)
+            {
+                *(int32_t*)(pSlotTileSizes + slot * SlotStride) = SlotTileSize();
+                auto region = (float*)(pSlotRegions + slot * 0x10);
+                region[0] = float(NightShadowLimits::SlotTileX(slot)) / atlas;
+                region[1] = float(NightShadowLimits::SlotTileY(slot)) / atlas;
+                region[2] = 0.0f;
+                region[3] = float(SlotTileSize()) / atlas;
+            }
+
+            for (int32_t i = 0; i < CacheCount; i++)
+            {
+                auto entry = pCache + i * CacheStride;
+                *(int32_t*)(entry + 0x04) = CacheTileSize();
+                *(float*)(entry + 0xC0) = float(NightShadowLimits::CacheTileX(i)) / atlas;
+                *(float*)(entry + 0xC4) = float(NightShadowLimits::CacheTileY(i)) / atlas;
+                *(float*)(entry + 0xC8) = 0.0f;
+                *(float*)(entry + 0xCC) = float(CacheTileSize()) / atlas;
+            }
+            return;
+        }
+
         // A per-frame shadow is copied to a quarter of the atlas' width (its column) in the lower half; the lighting
         // reads it from the part of that quarter the tile fills, all of it at Ultra
         for (int32_t slot = 0; slot < SlotCount; slot++)
@@ -690,7 +750,7 @@ namespace NightShadows
 
     // Per-frame shadows left out this frame, as their cached shadow is the whole shadow (SkipStillShadows): the light
     // they belong to by slot. They keep their slot, so for the choice of shadows they still have one.
-    uint32_t skippedSlots[SlotCount] = {};
+    uint32_t skippedSlots[MaxSlotCount] = {};
 
     uint32_t SlotTrackingID(int32_t slot)
     {
@@ -761,8 +821,8 @@ namespace NightShadows
     // Shadows fade with distance, and over time when a light gains or loses its shadow: a light that a more important
     // one is about to replace keeps its place until its shadow has faded out, and the one that takes the place fades
     // in, so streetlights trading shadows as the camera moves never pop. 0 is the full shadow, 1 none.
-    float cacheFade[CacheCount] = {};
-    float slotFade[SlotCount] = {};
+    float cacheFade[MaxCacheCount] = {};
+    float slotFade[MaxSlotCount] = {};
 
     constexpr float ShadowFadeSeconds = 0.4f;
 
@@ -773,7 +833,7 @@ namespace NightShadows
         uint32_t frame = 0;
     };
     std::unordered_map<uint32_t, ShadowFadeState> fadeStates;
-    uint32_t cacheOwners[CacheCount] = {};
+    uint32_t cacheOwners[MaxCacheCount] = {};
 
     // One light hands its place over at a time: lights keep their shadow while the one that a waiting light beats
     // fades out; once that fade is complete it drops back to its own value and the waiting one takes exactly its place
@@ -790,7 +850,7 @@ namespace NightShadows
     {
         uint32_t frame;
         float waiting;
-        float cached[CacheCount];
+        float cached[MaxCacheCount];
         uint32_t trackingIDs[LightTableSize];
         float values[LightTableSize];
         float coneCos[LightTableSize];
@@ -976,8 +1036,8 @@ namespace NightShadows
     uintptr_t pSlots = 0;
     int32_t* pSlotCopyIndex = nullptr;
     uintptr_t pSlotCopies = 0;
-    float slotConeCos[SlotCount] = {};
-    float slotTangents[SlotCount][3] = {};
+    float slotConeCos[MaxSlotCount] = {};
+    float slotTangents[MaxSlotCount][3] = {};
 
     // The render phase flags that draw the map (buildings, trees) and the objects that don't move (lampposts, traffic
     // lights), set for shadows rendered without a cache like the game's cached shadows have them
@@ -1346,7 +1406,9 @@ namespace NightShadows
             *ShadowCuts::pPreviousLights = ShadowCuts::lights.data();
             *ShadowCuts::pPreviousLightCount = ShadowCuts::lightCount;
         }
+        NightShadowLimits::BeginUpdate();
         shCWarpShadowUpdate.ccall<void>();
+        NightShadowLimits::EndUpdate();
         if (cut)
         {
             *ShadowCuts::pPreviousLights = previousLights;
@@ -1634,6 +1696,63 @@ namespace NightShadows
         }
         return false;
     }
+
+    // Hooks on instructions that hold the address of a shadow table. A hook keeps a copy of the instruction it sits
+    // on, so these are taken off and put back when the limits move the tables (nightshadowlimits.ixx).
+    uintptr_t pSlotCacheIndices = 0;
+    void* pCopyPosition = nullptr;
+    void* pCacheEntryCopy = nullptr;
+    void* pSlotProjection = nullptr;
+    SafetyHookMid shCopyPosition, shCacheEntryCopy, shSlotProjection;
+
+    void InstallTableHooks()
+    {
+        // A cached shadow copied to a point map, where a light adds its moving objects to it
+        shCopyPosition = safetyhook::create_mid(pCopyPosition, [](SafetyHookContext& regs)
+        {
+            regs.xmm2.f32[0] = float(AtlasSize());
+        });
+
+        // A shadow that's also cached copies its slot to the cache entry; the entry keeps its tile size
+        shCacheEntryCopy = safetyhook::create_mid(pCacheEntryCopy, [](SafetyHookContext& regs)
+        {
+            auto index = *(int32_t*)(pSlotCacheIndices + regs.esi);
+            if (index != -1)
+                *(int32_t*)(pCache + index * CacheStride + 0x04) = CacheTileSize();
+        });
+
+        // Perspective spotlight shadows: the slot's projection is chosen before its camera is set up, which
+        // the game's perspective type builds through its own function, and the shadow shader then renders
+        // the depth along the beam
+        shSlotProjection = safetyhook::create_mid(pSlotProjection, [](SafetyHookContext& regs)
+        {
+            // An uncached perspective light, or a light admitted on a cut before its cache was ready,
+            // draws buildings, trees and lampposts into its live map until a cached baseline is available
+            if (ChooseSlotProjection(regs.esi))
+                *(uint32_t*)(regs.edi + 0x8D0) |= RenderMapFlags;
+        });
+    }
+
+    void RemoveTableHooks()
+    {
+        shCopyPosition = {};
+        shCacheEntryCopy = {};
+        shSlotProjection = {};
+    }
+
+    // The tables are the limits' own now: sixteen slots and more cached shadows
+    void OnTablesMoved()
+    {
+        pSlots = NightShadowLimits::SlotTable();
+        pSlotTileSizes = pSlots + 0x04;
+        pSlotCacheIndices = pSlots + 0xF0;
+        pSlotTrackingIDs = (uint8_t*)(pSlots + 0xF8);
+        pSlotRegions = NightShadowLimits::RegionTable();
+        pSlotCopies = NightShadowLimits::SlotCopyTable();
+        pCache = NightShadowLimits::CacheTable();
+        SlotCount = NightShadowLimits::ShadowSlots();
+        CacheCount = NightShadowLimits::CachedShadows();
+    }
 }
 
 namespace CLights
@@ -1689,7 +1808,7 @@ int __cdecl GetNightShadowMemory(int32_t tileSize)
     if (tileSize < 256)
         return 0;
 
-    auto atlas = tileSize * NightShadows::CacheColumns;
+    auto atlas = NightShadows::AtlasSize(tileSize, NightShadows::UltraSelected());
     auto slot = NightShadows::SlotTileSize(tileSize, NightShadows::UltraSelected());
     return atlas * atlas * 4 + slot * 4 * slot * 4 + slot * slot * 8 + 24; // Atlas, hemicube, the two point maps
 }
@@ -1775,10 +1894,7 @@ public:
 
                     // A cached shadow copied to a point map, where a light adds its moving objects to it
                     pattern = hook::pattern("F3 0F 59 15 ? ? ? ? F3 0F 10 86 ? ? ? ? F3 0F 10 8E");
-                    static auto CopyPositionHook = safetyhook::create_mid(pattern.get_first(8), [](SafetyHookContext& regs)
-                    {
-                        regs.xmm2.f32[0] = float(NightShadows::AtlasSize());
-                    });
+                    NightShadows::pCopyPosition = pattern.get_first(8);
                     pattern = hook::pattern("FF 35 ? ? ? ? FF 35 ? ? ? ? E8 ? ? ? ? 83 C4 34 80 7D 10 00");
                     static auto CopySizeHook = safetyhook::create_mid(pattern.get_first(12), [](SafetyHookContext& regs)
                     {
@@ -1800,13 +1916,8 @@ public:
 
                     // A shadow that's also cached copies its slot to the cache entry; the entry keeps its tile size
                     pattern = hook::pattern("8B 8E ? ? ? ? 83 F9 FF 74 0F C1 E1 08 55 81 C1 ? ? ? ? E8 ? ? ? ? 80 BE");
-                    static auto pSlotCacheIndices = *pattern.get_first<uintptr_t>(2);
-                    static auto CacheEntryCopyHook = safetyhook::create_mid(pattern.get_first(26), [](SafetyHookContext& regs)
-                    {
-                        auto index = *(int32_t*)(pSlotCacheIndices + regs.esi);
-                        if (index != -1)
-                            *(int32_t*)(NightShadows::pCache + index * NightShadows::CacheStride + 0x04) = NightShadows::CacheTileSize();
-                    });
+                    NightShadows::pSlotCacheIndices = *pattern.get_first<uintptr_t>(2);
+                    NightShadows::pCacheEntryCopy = pattern.get_first(26);
 
                     // Fading shadows: set for each light the lighting draws with a shadow
                     pattern = hook::pattern("55 8B EC 83 E4 F0 83 EC 2C F3 0F 10 05 ? ? ? ? F3 0F 11 44 24 0C F3 0F 10 05 ? ? ? ? 56 8D 44 24 10 50 FF 35");
@@ -1820,14 +1931,12 @@ public:
                     // the depth along the beam
                     pattern = hook::pattern("83 BE ? ? ? ? 02 55 8D AE ? ? ? ? 52 53 75 24 E8");
                     NightShadows::pSlots = *pattern.get_first<uintptr_t>(2);
-                    static auto SlotProjectionHook = safetyhook::create_mid(pattern.get_first(0), [](SafetyHookContext& regs)
-                    {
-                        // An uncached perspective light, or a light admitted on a cut before its cache was ready,
-                        // draws buildings, trees and lampposts into its live map until a cached baseline is available
-                        if (NightShadows::ChooseSlotProjection(regs.esi))
-                            *(uint32_t*)(regs.edi + 0x8D0) |= NightShadows::RenderMapFlags;
-                    });
+                    NightShadows::pSlotProjection = pattern.get_first(0);
                     injector::MakeCALL(pattern.get_first(18), NightShadows::SetUpPerspectiveSlot, true);
+
+                    // The hooks on instructions that hold a table address: the cached shadow's copy, the cache
+                    // entry's copy and the slot's projection
+                    NightShadows::InstallTableHooks();
 
                     pattern = hook::pattern("0F 28 05 ? ? ? ? 56 8D 44 24 10 50 FF 35 ? ? ? ? 0F 29 44 24 18 E8");
                     static auto PerspectiveModeHook = safetyhook::create_mid(pattern.get_first(24), [](SafetyHookContext& regs)
@@ -1858,7 +1967,7 @@ public:
                     pattern = hook::pattern("81 C1 00 04 00 00 81 F9 ? ? ? ? 0F 8C");
                     injector::WriteMemory(pattern.get_first(8), *pattern.get_first<uint32_t>(8) + 8 * NightShadows::CacheStride, true);
                     pattern = hook::pattern("41 81 E1 07 00 00 80 79 05 49 83 C9 F8 41");
-                    injector::WriteMemory<uint8_t>(pattern.get_first(3), NightShadows::CacheCount - 1, true);
+                    injector::WriteMemory<uint8_t>(pattern.get_first(3), uint8_t(NightShadows::CacheCount - 1), true);
                     injector::WriteMemory<uint8_t>(pattern.get_first(12), uint8_t(-NightShadows::CacheCount), true);
 
                     NightShadows::bStreetlightsCached = true;
@@ -2027,6 +2136,7 @@ public:
                 }
                 static auto SetUpRenderListHook = safetyhook::create_mid(pattern.get_first(callOffset), [](SafetyHookContext& regs)
                 {
+                    NightShadowLimits::NoteShadowScan();
                     NightShadows::SetUpExclusions(*(int32_t*)(regs.esi + 0x938), *(int32_t*)(regs.esi + 0x940));
                 });
             }
@@ -2156,6 +2266,11 @@ public:
                 CLights::hbAddSceneLight.fun = injector::MakeCALL(pattern.count(2).get(0).get<void*>(9), CLights::AddVehicleLightNPC).get();
                 CLights::hbAddSceneLight.fun = injector::MakeCALL(pattern.count(2).get(1).get<void*>(9), CLights::AddVehicleLightNPC).get();
             }
+
+            // Fifteen per-frame shadows and forty-eight cached ones (1.2.0.59 only), once the hooks above are in place:
+            // the limits are raised when the game sets its shadows up, or not at all (nightshadowlimits.ixx)
+            if (NightShadows::pSlotProjection)
+                NightShadowLimits::Install({ NightShadows::RemoveTableHooks, NightShadows::InstallTableHooks, NightShadows::OnTablesMoved });
         };
     }
 } NightShadowsInit;
